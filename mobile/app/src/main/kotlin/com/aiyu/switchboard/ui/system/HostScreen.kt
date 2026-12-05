@@ -1,5 +1,6 @@
 package com.aiyu.switchboard.ui.system
 
+import android.widget.Toast
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -27,12 +28,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
-import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Bedtime
-import androidx.compose.material.icons.rounded.PowerSettingsNew
-import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Laptop
@@ -42,6 +41,8 @@ import androidx.compose.material.icons.rounded.Monitor
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.SwapHoriz
@@ -61,6 +62,7 @@ import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.ToggleButton
@@ -82,7 +84,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -92,6 +97,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aiyu.switchboard.AppViewModel
 import com.aiyu.switchboard.data.SavedHost
 import com.aiyu.switchboard.net.Cmd
+import com.aiyu.switchboard.net.Display
 import com.aiyu.switchboard.net.HostConnection
 import com.aiyu.switchboard.net.HostState
 import com.aiyu.switchboard.net.Link
@@ -271,6 +277,24 @@ fun VolumeRow(level: Int, muted: Boolean, conn: HostConnection) {
     )
 }
 
+/** Switches one display off or on; nothing for a display that cannot be. Says why when it fails. */
+@Composable
+fun PowerSwitch(d: Display, conn: HostConnection, modifier: Modifier = Modifier) {
+    val on = d.power ?: return
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    Switch(
+        checked = on,
+        onCheckedChange = { want ->
+            scope.launch {
+                val r = conn.send(Cmd.setDisplayPower(d.id, want))
+                if (!r.ok) Toast.makeText(context, r.error ?: "That did not work.", Toast.LENGTH_LONG).show()
+            }
+        },
+        modifier = modifier.semantics { contentDescription = "${d.name} power" },
+    )
+}
+
 /** Panel chips, one brightness slider for the chosen panel, and quick presets. */
 @Composable
 private fun DisplaysPod(s: HostState, conn: HostConnection, onOpen: () -> Unit) {
@@ -296,6 +320,13 @@ private fun DisplaysPod(s: HostState, conn: HostConnection, onOpen: () -> Unit) 
                         leadingIcon = { Icon(if (x.external) Icons.Rounded.Monitor else Icons.Rounded.Laptop, null, Modifier.size(16.dp)) },
                     )
                 }
+            }
+        }
+        if (d.power != null) {
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(if (d.power) "Screen on" else "Screen off", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+                PowerSwitch(d, conn)
             }
         }
         Spacer(Modifier.height(12.dp))

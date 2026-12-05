@@ -234,6 +234,7 @@ private fun DisplayCard(d: Display, conn: HostConnection) {
             Spacer(Modifier.width(12.dp))
             Text(d.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
             MonoBadge(if (d.external) "DDC/CI" else "Internal", color = cs.surfaceContainerHighest, content = cs.onSurfaceVariant)
+            PowerSwitch(d, conn, Modifier.padding(start = 12.dp))
         }
         Spacer(Modifier.height(14.dp))
         LevelRow(d.brightness, "${d.name} brightness", { conn.post(Cmd.setBrightness(d.id, it)) }, icon = Icons.Rounded.WbSunny)
