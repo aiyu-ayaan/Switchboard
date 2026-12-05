@@ -294,6 +294,18 @@ export function Home({ status, go }: { status: Status | null; go: (r: Route) => 
               <p className="text-caption text-muted">{d.kind === 'internal' ? 'Built-in · backlight' : 'External · DDC/CI'}</p>
             </div>
             <span className="text-page font-semibold tabular">{d.brightness ?? '—'}</span>
+            {d.power !== undefined && (
+              <Button
+                variant="text"
+                size="sm"
+                aria-pressed={d.power}
+                // The last lit screen stays on: there would be nothing left to switch it back with.
+                disabled={d.power && state!.displays.filter((x) => x.power !== false).length < 2}
+                onClick={() => act({ type: 'set_display_power', display: d.id, on: !d.power })}
+              >
+                {d.power ? 'Turn off' : 'Turn on'}
+              </Button>
+            )}
           </div>
           <Slider label={`${d.name} brightness`} icon={<Sun size={20} />} value={d.brightness} onCommit={(level) => act({ type: 'set_brightness', display: d.id, level })} />
           {d.kind === 'external' && (
