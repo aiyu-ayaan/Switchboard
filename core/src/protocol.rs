@@ -120,6 +120,8 @@ pub enum Command {
     /// Put text on the computer's clipboard.
     ClipboardSet { text: String },
     Power { action: PowerAction },
+    /// Switch one monitor off or back on; see `Display::power`.
+    SetDisplayPower { display: String, on: bool },
     Ping,
     /// The phone forgot this desktop; the desktop drops it too.
     Unpair,
@@ -319,6 +321,9 @@ pub struct Display {
     pub kind: DisplayKind,
     pub brightness: Option<u8>,
     pub contrast: Option<u8>,
+    /// Whether this display is on; absent when it cannot be switched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
