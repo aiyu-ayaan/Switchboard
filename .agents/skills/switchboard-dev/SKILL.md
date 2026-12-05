@@ -32,7 +32,7 @@ All primary engineering references and developer standards are maintained in the
 - **Primary Claude Code & AI Instructions**: [`development/CLAUDE.md`](../../development/CLAUDE.md)
 - **Commit Standards & Submodule Handling**: [`development/Commit.md`](../../development/Commit.md)
 - **CI/CD Release & Docs Triggers**: [`development/Release-Commit.md`](../../development/Release-Commit.md)
-  - Release markers (`!alpha`, `!beta`, `!stable`, `!patch`, `!minor`, `!major`, `!docs`).
+  - Release markers (`!alpha`, `!beta`, `!stable`, `!fix`, `!feat`, `!major`, `!patch`, `!docs`) at the start of the subject; they open a release PR.
 - **Developer Submodule Portal**: [`development/README.md`](../../development/README.md)
 
 ---
