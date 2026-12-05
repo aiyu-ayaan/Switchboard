@@ -23,7 +23,8 @@ object QuickActions {
         val connections = (context.applicationContext as App).connections
         val data = connections.vault.data.value
         val host = data.hosts.find { it.id == data.selected } ?: data.hosts.firstOrNull() ?: return "No computer is paired yet."
-        val foreground = ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        // Asked each time: the app may be opened while the action runs.
+        fun foreground() = ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
         connections.start()
         try {
             val conn = withTimeoutOrNull(5_000) { connections.live.first { host.id in it }[host.id] } ?: return "Couldn't reach ${host.name}."
@@ -41,9 +42,9 @@ object QuickActions {
             return result.error ?: "That did not work."
         } finally {
             // Let the connection go again unless the app is open or files are still moving.
-            if (!foreground) {
+            if (!foreground()) {
                 delay(1_500)
-                if (!connections.transfers.busy.value) connections.stop()
+                if (!foreground() && !connections.transfers.busy.value) connections.stop()
             }
         }
     }

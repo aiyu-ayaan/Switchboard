@@ -27,7 +27,7 @@ class App : Application() {
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
                 stopper?.cancel()
-                connections.start()
+                connections.resume()
             }
 
             override fun onStop(owner: LifecycleOwner) {

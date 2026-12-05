@@ -111,12 +111,14 @@ class HostConnection(
         target = target.copy(addrs = addrs, port = port)
     }
 
+    @Synchronized
     fun start() {
         if (!stopped) return
         stopped = false
         loop = scope.launch { run() }
     }
 
+    @Synchronized
     fun stop() {
         stopped = true
         loop?.cancel()
@@ -125,6 +127,7 @@ class HostConnection(
     }
 
     /** Reconnect now instead of waiting out the backoff. */
+    @Synchronized
     fun retry() {
         stop()
         start()

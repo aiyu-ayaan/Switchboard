@@ -1,6 +1,8 @@
 package com.aiyu.switchboard.net
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.provider.Settings
 import com.aiyu.switchboard.data.PairSecret
@@ -46,6 +48,12 @@ class Connections(context: Context, val vault: Vault) {
         ?: "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
 
     init {
+        // Wi-Fi coming back (after sleep, or another network): do not wait out the backoff.
+        context.getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(
+            object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) = refresh()
+            },
+        )
         // A desktop seen at a new address: remember it and retry right away.
         scope.launch {
             discovery.found.collect { found ->
@@ -97,6 +105,29 @@ class Connections(context: Context, val vault: Vault) {
         vault.data.value.hosts.forEach { connectionFor(it).start() }
         publish()
         discovery.start()
+    }
+
+    /** The app is on screen again. */
+    fun resume() {
+        refresh()
+        start()
+    }
+
+    /**
+     * Brings running links up to date: one that is down reconnects now, and one
+     * that claims to be up has to answer, because a socket can die unnoticed
+     * while the phone sleeps.
+     */
+    @Synchronized
+    private fun refresh() {
+        if (!running) return
+        conns.values.forEach { c ->
+            when (c.link.value) {
+                is Link.Online -> scope.launch { if (!c.send(Cmd.ping()).ok) c.retry() }
+                is Link.Refused -> {}
+                else -> c.retry()
+            }
+        }
     }
 
     @Synchronized

@@ -128,6 +128,7 @@ data class Stats(
 /** Phone-to-desktop commands, built as the flat objects serde expects. */
 object Cmd {
     fun hello() = obj("hello")
+    fun ping() = obj("ping")
     fun setVolume(level: Int) = obj("set_volume") { put("level", level.coerceIn(0, 100)) }
     fun setMute(muted: Boolean) = obj("set_mute") { put("muted", muted) }
     fun setOutput(output: String) = obj("set_output") { put("output", output) }
