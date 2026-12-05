@@ -3,17 +3,30 @@
 #
 # TRIGGERING
 #
-# A marker in the commit message on `master`, per development/Release-Commit.md:
+# A marker at the START of a commit subject on master. The rules live in
+# scripts/release-version.mjs and the notes in scripts/release-notes.mjs; both
+# have a --check self-test.
 #
-#   !alpha   !beta     pre-release, bumps the pre-release counter
-#   !stable            promotes the current pre-release to a final version
-#   !patch  !fix       0.1.0 -> 0.1.1
-#   !minor  !feat      0.1.0 -> 0.2.0
-#   !major             0.1.0 -> 1.0.0
+#   !alpha    0.1.0          -> 0.1.1-alpha.1   pre-release
+#             0.1.1-alpha.1  -> 0.1.1-alpha.2
+#   !beta     0.1.1-alpha.2  -> 0.1.1-beta.1
+#   !stable   0.1.1-beta.1   -> 0.1.1           promote, no bump
+#   !fix      0.1.1          -> 0.1.2
+#   !feat     0.1.2          -> 0.2.0
+#   !major    0.2.0          -> 1.0.0
+#   !patch    0.2.0          -> 0.2.0           rebuild the release in place
 #
-# A commit with no marker builds nothing. `workflow_dispatch` does the same
-# thing with the marker picked from a menu, which is the way to re-cut a
-# release without an empty commit.
+# TWO STEPS, NOT ONE
+#
+# master takes changes through pull requests only, so nothing here pushes to it
+# on the way to a release.
+#
+#   1. A marker on master opens (or updates) a release PR that bumps the version
+#      and writes the CHANGELOG entry. Nothing is built.
+#   2. Merging that PR builds and publishes. The tag and the GitHub Release are
+#      created last.
+#
+# `!patch` skips step 1. A failed release is rolled back.
 #
 # INSTALLING
 #
@@ -29,6 +42,7 @@
 #
 # The APKs are unsigned when ANDROID_KEYSTORE_BASE64 is absent, so a fork can
 # run this without being handed a signing key.
+
 name: Release
 
 on:
@@ -36,108 +50,278 @@ on:
     branches: [master]
   workflow_dispatch:
     inputs:
-      marker:
-        description: 'Release kind'
+      mode:
+        description: 'pr = open the release PR; release = build and publish the version master already carries; patch = rebuild the artifacts of that version in place'
+        required: true
+        default: pr
         type: choice
-        options: [alpha, beta, stable, patch, fix, minor, major]
+        options: [pr, release, patch]
+      marker:
+        description: 'Release type (pr mode only)'
+        required: false
         default: alpha
+        type: choice
+        options: [alpha, beta, stable, fix, feat, major]
 
 permissions:
   contents: write
+  pull-requests: write
   actions: write # delete the build artifacts once they are published
 
+# Never two releases at once: the second would compute its version from a
+# VERSION the first has already moved past.
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
-  plan:
-    name: Plan
+  # --- Step 1: the release PR ------------------------------------------------
+
+  version:
+    name: Work out the next version
+    if: github.event_name == 'push' || inputs.mode == 'pr'
     runs-on: ubuntu-latest
     outputs:
-      release: ${{ steps.plan.outputs.release }}
-      version: ${{ steps.plan.outputs.version }}
-      prerelease: ${{ steps.plan.outputs.prerelease }}
+      release: ${{ steps.next.outputs.release }}
+      marker: ${{ steps.next.outputs.marker }}
+      version: ${{ steps.next.outputs.version }}
+      current: ${{ steps.current.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Work out the version
-        id: plan
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      # Every subject pushed, not just the head commit: a push of three commits
+      # where the middle one asks for a release is still a release.
+      - name: Collect pushed commit subjects
+        if: github.event_name == 'push'
         env:
-          DISPATCH_MARKER: ${{ inputs.marker }}
-          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
         run: |
-          set -eu
-
-          # A dispatch says which kind directly; a push has to be read for a
-          # marker. `!feat` is spelled both ways in Release-Commit.md.
-          if [ -n "${DISPATCH_MARKER:-}" ]; then
-            marker="$DISPATCH_MARKER"
+          if [ -n "$BEFORE_SHA" ] && [ "$(echo "$BEFORE_SHA" | tr -d 0)" != "" ] \
+             && git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null; then
+            git log "$BEFORE_SHA..$AFTER_SHA" --format=%s > subjects.txt
           else
-            marker=""
-            for candidate in major minor feat patch fix stable beta alpha; do
-              case "$COMMIT_MESSAGE" in
-                *"!$candidate"*) marker="$candidate"; break ;;
-              esac
-            done
+            git log -1 --format=%s > subjects.txt
           fi
-          [ "$marker" = feat ] && marker=minor
-          [ "$marker" = fix ] && marker=patch
+          cat subjects.txt
 
-          if [ -z "$marker" ]; then
-            echo "No release marker in the commit message; nothing to build."
-            echo "release=false" >> "$GITHUB_OUTPUT"
+      - name: Use the dispatched marker
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          echo "!${{ inputs.marker }}: manual release" > subjects.txt
+          cat subjects.txt
+
+      - id: current
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Next version
+        id: next
+        run: |
+          node scripts/release-version.mjs \
+            --current "${{ steps.current.outputs.version }}" \
+            --subjects-file subjects.txt | tee -a "$GITHUB_OUTPUT"
+
+      - name: Nothing to release
+        if: steps.next.outputs.release != 'true'
+        run: echo "No !major/!feat/!fix/!alpha/!beta/!stable/!patch marker on this push."
+
+  release-pr:
+    name: Release PR for v${{ needs.version.outputs.version }}
+    needs: version
+    # A `!patch` has no diff to show, so it has no PR either.
+    if: needs.version.outputs.release == 'true' && needs.version.outputs.marker != 'patch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Bump the version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          node -e "
+            const fs = require('fs');
+            for (const p of ['package.json', 'frontend/package.json']) {
+              const j = JSON.parse(fs.readFileSync(p, 'utf8'));
+              j.version = process.env.VERSION;
+              fs.writeFileSync(p, JSON.stringify(j, null, 2) + '\n');
+            }
+          "
+
+      # Everything since the last released tag, which is what this version
+      # contains. On the first release there is no tag and the whole history is
+      # the answer.
+      - name: Write the CHANGELOG entry
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          PREVIOUS: ${{ needs.version.outputs.current }}
+        run: |
+          if git rev-parse -q --verify "refs/tags/v${PREVIOUS}" > /dev/null; then
+            git log "v${PREVIOUS}..HEAD" --format=%s > subjects.txt
+          else
+            git log --format=%s > subjects.txt
+          fi
+          node scripts/release-notes.mjs \
+            --version "$VERSION" \
+            --previous "$PREVIOUS" \
+            --repository "$GITHUB_REPOSITORY" \
+            --subjects-file subjects.txt > CHANGELOG.next.md
+          mv CHANGELOG.next.md CHANGELOG.md
+          rm -f subjects.txt
+          cat CHANGELOG.md
+
+      - name: Open or update the release PR
+        id: pr
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          commit-message: 'chore(release): v${{ needs.version.outputs.version }}'
+          title: 'chore(release): v${{ needs.version.outputs.version }}'
+          body: |
+            Automated release PR — a `!${{ needs.version.outputs.marker }}` marker on master.
+
+            | | |
+            | --- | --- |
+            | From | `${{ needs.version.outputs.current }}` |
+            | To | `${{ needs.version.outputs.version }}` |
+            | Marker | `!${{ needs.version.outputs.marker }}` |
+            | Builds | Android APK, Windows installer, Linux AppImage and .deb |
+
+            Changed here: `package.json`, `frontend/package.json`, `CHANGELOG.md`.
+            The CHANGELOG diff is the release note — edit it in this branch if it
+            reads badly, that is what this PR is for.
+
+            **Merging this PR is what releases.** Closing it without merging releases
+            nothing.
+          branch: chore/release-v${{ needs.version.outputs.version }}
+          base: master
+          labels: release
+          delete-branch: true
+
+      - name: Ensure the PR exists
+        if: steps.pr.outputs.pull-request-number == ''
+        run: |
+          echo "No release PR was created or updated."
+          echo "Branch protection, or a v${{ needs.version.outputs.version }} that already exists."
+          exit 1
+
+      - name: Summary
+        run: |
+          echo "### Release PR for v${{ needs.version.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "${{ steps.pr.outputs.pull-request-url }}" >> "$GITHUB_STEP_SUMMARY"
+
+  # --- Step 2: merging that PR is the release --------------------------------
+
+  merged:
+    name: Detect a merged release PR
+    if: github.event_name == 'push' || inputs.mode != 'pr'
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.detect.outputs.release }}
+      version: ${{ steps.detect.outputs.version }}
+      prerelease: ${{ steps.detect.outputs.prerelease }}
+      patch: ${{ steps.detect.outputs.patch }}
+    steps:
+      # The whole history: HEAD^ is what the version is compared against.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Is this the release commit
+        id: detect
+        env:
+          EVENT: ${{ github.event_name }}
+          MODE: ${{ inputs.mode }}
+          SUBJECT: ${{ github.event.head_commit.message }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          subject="$(printf '%s' "$SUBJECT" | head -1)"
+          current="$(node -p "require('./package.json').version")"
+          release=false
+          patch=false
+
+          if [ "$EVENT" = workflow_dispatch ]; then
+            # Asked for by hand: release whatever master carries. This is the
+            # way back after a rollback, and how the very first version ships.
+            release=true
+            [ "$MODE" = patch ] && patch=true
+            echo "Dispatched ($MODE): v${current} as master stands."
+          else
+            # A squash or rebase merge puts the PR title on the commit.
+            case "$subject" in
+              'chore(release): v'*) release=true ;;
+            esac
+
+            # A merge commit's subject says nothing, so the version in package.json
+            # is the answer instead: only a release PR moves it.
+            previous="$(git show HEAD^:package.json 2>/dev/null | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version" 2>/dev/null || true)"
+            echo "subject: ${subject}"
+            echo "version: ${previous:-<unknown>} -> ${current}"
+            if [ -n "$previous" ] && [ "$previous" != "$current" ]; then
+              release=true
+            fi
+
+            # No new version, so it may still be a `!patch`.
+            if [ "$release" != true ]; then
+              if [ -n "$BEFORE_SHA" ] && [ "$(echo "$BEFORE_SHA" | tr -d 0)" != "" ] \
+                 && git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null; then
+                git log "$BEFORE_SHA..$GITHUB_SHA" --format=%s > subjects.txt
+              else
+                git log -1 --format=%s > subjects.txt
+              fi
+              plan="$(node scripts/release-version.mjs --current "$current" --subjects-file subjects.txt)"
+              if [ "$(printf '%s\n' "$plan" | sed -n 's/^marker=//p')" = patch ]; then
+                release=true
+                patch=true
+                echo "!patch: rebuilding v${current} in place."
+              fi
+            fi
+          fi
+
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          if [ "$release" != true ]; then
+            echo "Not a release commit; nothing is built."
             exit 0
           fi
 
-          current="$(node -p "require('./package.json').version")"
-          echo "Current version: $current, marker: $marker"
+          # A patch replaces a release that exists. Without the tag there is
+          # nothing to replace.
+          if [ "$patch" = true ] && ! git rev-parse -q --verify "refs/tags/v${current}" > /dev/null; then
+            echo "::error::v${current} has never been released; a patch has nothing to replace."
+            exit 1
+          fi
 
-          # 0.1.0 or 0.1.0-alpha.3 -> core and counter, handled separately.
-          core="${current%%-*}"
-          suffix=""
-          case "$current" in *-*) suffix="${current#*-}" ;; esac
-          major="${core%%.*}"
-          rest="${core#*.}"
-          minor="${rest%%.*}"
-          patch="${rest#*.}"
-
-          case "$marker" in
-            major) next="$((major + 1)).0.0" ;;
-            minor) next="${major}.$((minor + 1)).0" ;;
-            patch) next="${major}.${minor}.$((patch + 1))" ;;
-            stable)
-              # Drops the pre-release suffix. Already stable means a patch bump,
-              # because a release that reuses a version is not a release.
-              if [ -n "$suffix" ]; then next="$core"
-              else next="${major}.${minor}.$((patch + 1))"; fi
-              ;;
-            alpha|beta)
-              # Continue the counter when the channel matches, otherwise start
-              # the new channel at 1 on the next patch.
-              case "$suffix" in
-                "$marker".*) next="${core}-${marker}.$(( ${suffix#*.} + 1 ))" ;;
-                "") next="${major}.${minor}.$((patch + 1))-${marker}.1" ;;
-                *)  next="${core}-${marker}.1" ;;
-              esac
-              ;;
+          case "$current" in
+            *-alpha.*|*-beta.*) prerelease=true ;;
+            *)                  prerelease=false ;;
           esac
 
-          case "$next" in *-*) pre=true ;; *) pre=false ;; esac
-
-          echo "Next version: $next (prerelease: $pre)"
           {
-            echo "release=true"
-            echo "version=$next"
-            echo "prerelease=$pre"
+            echo "version=$current"
+            echo "prerelease=$prerelease"
+            echo "patch=$patch"
           } >> "$GITHUB_OUTPUT"
+          echo "Releasing v$current (prerelease: $prerelease, patch: $patch)."
 
   android:
     name: Android ${{ matrix.label }}
-    needs: plan
-    if: needs.plan.outputs.release == 'true'
+    needs: merged
+    if: needs.merged.outputs.release == 'true'
     runs-on: ubuntu-latest
     strategy:
       # One failing should not hide what the other did.
@@ -202,7 +386,7 @@ jobs:
 
       - name: Build ${{ matrix.label }}
         env:
-          SWITCHBOARD_VERSION_NAME: ${{ needs.plan.outputs.version }}
+          SWITCHBOARD_VERSION_NAME: ${{ needs.merged.outputs.version }}
           ANDROID_KEYSTORE_FILE: ${{ steps.keystore.outputs.path }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -213,7 +397,7 @@ jobs:
       # been downloaded.
       - name: Name the artifacts after the version
         env:
-          VERSION: ${{ needs.plan.outputs.version }}
+          VERSION: ${{ needs.merged.outputs.version }}
           KIND: ${{ matrix.artifact }}
         run: |
           mkdir -p "$RUNNER_TEMP/out"
@@ -237,8 +421,8 @@ jobs:
 
   desktop:
     name: Desktop ${{ matrix.label }}
-    needs: plan
-    if: needs.plan.outputs.release == 'true'
+    needs: merged
+    if: needs.merged.outputs.release == 'true'
     # Each host builds its own daemon: the backend reaches native OS APIs, and
     # Electron itself is packaged per platform, so neither half cross-compiles
     # from the other.
@@ -301,7 +485,7 @@ jobs:
       - name: Set the installer version
         shell: bash
         env:
-          VERSION: ${{ needs.plan.outputs.version }}
+          VERSION: ${{ needs.merged.outputs.version }}
         run: |
           # electron-builder takes the version from frontend/package.json. The
           # NSIS version field is numeric-only, so a pre-release suffix is
@@ -347,7 +531,7 @@ jobs:
       - name: Name the artifacts after the version
         shell: bash
         env:
-          VERSION: ${{ needs.plan.outputs.version }}
+          VERSION: ${{ needs.merged.outputs.version }}
         run: |
           set -eu
           shopt -s nullglob
@@ -379,7 +563,7 @@ jobs:
         if: matrix.artifact == 'desktop-linux'
         shell: bash
         env:
-          VERSION: ${{ needs.plan.outputs.version }}
+          VERSION: ${{ needs.merged.outputs.version }}
         run: |
           set -eu
           export HOME="$RUNNER_TEMP/home"
@@ -411,16 +595,13 @@ jobs:
 
   publish:
     name: Publish
-    needs: [plan, android, desktop]
-    if: needs.plan.outputs.release == 'true'
+    needs: [merged, android, desktop]
+    if: >-
+      !cancelled() && needs.merged.outputs.release == 'true'
+      && !contains(needs.*.result, 'failure')
     runs-on: ubuntu-latest
     steps:
-      # Full history and tags: the release notes below are built from the
-      # commits since the previous tag, and the default shallow checkout has
-      # neither the tag to measure from nor the commits to list.
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - uses: actions/download-artifact@v4
         with:
@@ -435,41 +616,16 @@ jobs:
           ls artifacts/Switchboard-Setup-*.exe > /dev/null 2>&1 \
             || echo "::warning::The Windows installer failed to build; this release ships without it."
 
-      # Release notes from the commits themselves.
-      #
-      # `generate_release_notes` builds its list out of pull requests merged
-      # since the last tag. Work here lands directly on master, so there were
-      # none to find and every release shipped with an empty "What's Changed" --
-      # the changes were real, the notes just could not see them.
-      #
-      # Collected before the version commit below, so that commit is not itself
-      # part of the list.
-      - name: Collect the release notes
+      # The notes were written and reviewed in the release PR; reading them back
+      # out of CHANGELOG.md means the Release says what the diff said.
+      - name: Release notes
         id: notes
         env:
-          VERSION: ${{ needs.plan.outputs.version }}
+          VERSION: ${{ needs.merged.outputs.version }}
         run: |
           set -eu
-
-          # The newest release tag, not the nearest ancestor: this history was
-          # rebuilt after v1.2.0, so `git describe` would reach back to v1.1.7.
-          # Absent on the very first release, where the range is all of history.
-          previous="$(git tag --list 'v*' --sort=-creatordate | head -n 1)"
-          if [ -n "$previous" ]; then
-            echo "Collecting commits since $previous"
-          else
-            echo "No previous tag; taking the whole history."
-          fi
-
           {
-            echo "## What's Changed"
-            echo
-            # Merges carry no change of their own, and the bot's version commits
-            # are bookkeeping; everything else lands as its conventional-commit
-            # summary with the release marker trimmed off the end.
-            git log --no-merges --format='%s' ${previous:+"$previous..HEAD"} \
-              | grep -v '^chore(release):' \
-              | sed -e 's/ *![a-z]*$//' -e 's/^![a-z]* *: *//' -e 's/^/- /'
+            node scripts/release-notes.mjs --section --version "$VERSION"
             echo
             echo "### Install on Linux"
             echo
@@ -478,12 +634,7 @@ jobs:
             echo '```'
             echo
             echo "It checks the download against \`SHA256SUMS\`, puts the app and its logo in your applications menu, and updates when run again (\`--uninstall\` removes it). Windows and Android: use the files below; \`sha256sum -c SHA256SUMS\` checks them."
-            echo
-            if [ -n "$previous" ]; then
-              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${previous}...v${VERSION}"
-            fi
           } > "$RUNNER_TEMP/notes.md"
-
           cat "$RUNNER_TEMP/notes.md"
           echo "path=$RUNNER_TEMP/notes.md" >> "$GITHUB_OUTPUT"
 
@@ -497,35 +648,15 @@ jobs:
           sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
 
-      # The version in the manifests is what the next release bumps from, so it
-      # has to land on master. Pre-release suffixes included: `plan` reads them
-      # back to continue the counter.
-      - name: Record the version on master
-        env:
-          VERSION: ${{ needs.plan.outputs.version }}
-        run: |
-          node -e "
-            const fs = require('fs');
-            for (const p of ['package.json', 'frontend/package.json']) {
-              const j = JSON.parse(fs.readFileSync(p, 'utf8'));
-              j.version = process.env.VERSION;
-              fs.writeFileSync(p, JSON.stringify(j, null, 2) + '\n');
-            }
-          "
-          git config user.name 'github-actions[bot]'
-          git config user.email 'github-actions[bot]@users.noreply.github.com'
-          git add package.json frontend/package.json
-          git commit -m "chore(release): v${VERSION} [skip ci]"
-          git push
-
       # Last, once every artifact exists. A tag that names a release whose
       # installer failed to build is worse than no tag.
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ needs.plan.outputs.version }}
-          name: Switchboard v${{ needs.plan.outputs.version }}
-          prerelease: ${{ needs.plan.outputs.prerelease == 'true' }}
+          tag_name: v${{ needs.merged.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: Switchboard v${{ needs.merged.outputs.version }}
+          prerelease: ${{ needs.merged.outputs.prerelease == 'true' }}
           # Not generate_release_notes: it would append its own (empty) pull
           # request list under a second "What's Changed" heading.
           body_path: ${{ steps.notes.outputs.path }}
@@ -541,3 +672,85 @@ jobs:
         run: |
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --paginate --jq '.artifacts[].id' |
             xargs -r -I{} gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/{}"
+
+  # --- If any of that failed, leave nothing half-published -------------------
+
+  rollback:
+    name: Undo a failed release
+    needs: [merged, android, desktop, publish]
+    if: always() && needs.merged.outputs.release == 'true' && contains(needs.*.result, 'failure')
+    runs-on: ubuntu-latest
+    steps:
+      # A patch replaces a release that already exists; undoing it would delete
+      # that good release. Running the patch again is the fix.
+      - name: A failed patch is not rolled back
+        if: needs.merged.outputs.patch == 'true'
+        run: |
+          {
+            echo "### Patch of v${{ needs.merged.outputs.version }} failed"
+            echo
+            echo "Nothing was undone. Fix what failed and push \`!patch\` again. Repeating it is safe."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # master, not the release commit: the last step pushes to it. The
+      # RELEASE_TOKEN when there is one, because GITHUB_TOKEN cannot push to a
+      # protected branch.
+      - uses: actions/checkout@v4
+        if: needs.merged.outputs.patch != 'true'
+        with:
+          ref: master
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Delete the tag and the Release
+        if: needs.merged.outputs.patch != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.merged.outputs.version }}
+        run: |
+          if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release delete "v${VERSION}" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+            echo "deleted release v${VERSION} and its tag"
+          else
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/v${VERSION}" 2>/dev/null \
+              && echo "deleted tag v${VERSION}" \
+              || echo "no tag v${VERSION} to delete"
+          fi
+
+      # `[skip ci]` is not decoration. Without it this push comes straight back
+      # through `merged`, which reads a changed VERSION as a release PR landing.
+      - name: Take the version bump off master
+        if: needs.merged.outputs.patch != 'true'
+        env:
+          VERSION: ${{ needs.merged.outputs.version }}
+          SHA: ${{ github.sha }}
+        run: |
+          previous="$(git show "${SHA}^:package.json" 2>/dev/null | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version" 2>/dev/null || true)"
+          if [ -z "$previous" ] || [ "$previous" = "$VERSION" ]; then
+            echo "${SHA} did not bump the version; there is nothing to take off master."
+            exit 0
+          fi
+          # Anything pushed since is not this job's to move.
+          if [ "$(git rev-parse HEAD)" != "$SHA" ]; then
+            echo "::warning::master has moved past ${SHA}; the v${VERSION} bump is still on it and has to be reverted by hand."
+            exit 0
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+
+          # `-m 1` for a merge commit; a squash or rebase merge takes no parent number.
+          if [ "$(git rev-list --parents -n 1 "$SHA" | wc -w)" -gt 2 ]; then
+            git revert --no-commit -m 1 "$SHA"
+          else
+            git revert --no-commit "$SHA"
+          fi
+          git commit -q \
+            -m "revert(release): back out v${VERSION} [skip ci]" \
+            -m "The release failed and was rolled back, so master goes back to v${previous}."
+
+          if git push origin HEAD:master; then
+            echo "### Release v${VERSION} rolled back; master is back on v${previous}." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::Could not push the revert - branch protection, most likely. Revert ${SHA} by hand."
+          fi
