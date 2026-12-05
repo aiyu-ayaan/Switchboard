@@ -17,5 +17,5 @@
 
 * Release through a pull request
 * Point at the release flow notes
-* Ship the scanner, reconnect and monitor power fixes !alpha
+* Ship the scanner, reconnect and monitor power fixes
 
