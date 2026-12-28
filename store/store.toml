@@ -1,0 +1,10 @@
+id = "com.aiyu.switchboard"
+name = "Switchboard"
+tagline = "Control your computer from your phone"
+category = "tools"
+website = "https://github.com/aiyu-ayaan/Switchboard"
+
+[files]
+android = ["Switchboard-*.apk"]
+linux = ["Switchboard-*.AppImage"]
+windows = ["Switchboard-Setup-*.exe"]
